@@ -1,0 +1,325 @@
+/*
+ * Licensed under the Apache License, Version 2.0.
+ * You may obtain a copy of the License at https://www.apache.org/licenses/LICENSE-2.0
+ */
+package be.stef.rar;
+
+import be.stef.rar.util.Blake2sp;
+import be.stef.rar.util.Blake2spOutputStream;
+import be.stef.rar.util.CrcOutputStream;
+import be.stef.rar.util.NullOutputStream;
+import be.stef.rar4.Rar4HeaderParser;
+import be.stef.rar4.blocks.Rar4FileBlock;
+import be.stef.rar4.crypto.Rar4Crypto;
+import be.stef.rar4.crypto.Rar4DecryptInputStream;
+import be.stef.rar4.decompress.Rar4Decompressor;
+import be.stef.rar4.decompress.Rar4DecompressorRegistry;
+import be.stef.rar5.Rar5Reader;
+import be.stef.rar5.blocks.Rar5FileBlock;
+import be.stef.rar5.crypto.Rar5Crypto;
+import be.stef.rar5.decompress.Rar5LZDecoder;
+import be.stef.rar5.extra.Rar5ExtraCrypto;
+import be.stef.rar5.extra.Rar5ExtraHash;
+
+import java.io.EOFException;
+import java.io.IOException;
+import java.io.InputStream;
+import java.io.OutputStream;
+import java.nio.ByteBuffer;
+import java.nio.channels.SeekableByteChannel;
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.GregorianCalendar;
+import java.util.List;
+import java.util.Objects;
+import java.util.zip.CRC32;
+
+/**
+ * Reads a single-volume RAR4 or RAR5 archive without opening a local file.
+ * The caller owns the channel and must keep it open and unchanged while using
+ * this archive. Use a separate channel and archive for concurrent reads.
+ */
+public final class RarArchive {
+    private static final long MAX_DICTIONARY = 128L * 1024 * 1024;
+    private static final int MAX_KDF_EXPONENT = 24;
+
+    private final SeekableByteChannel channel;
+    private final String password;
+    private final boolean headersLocked;
+    private final List<Entry> entries;
+
+    private RarArchive(SeekableByteChannel channel, String password, boolean headersLocked,
+                       List<Entry> entries) {
+        this.channel = channel;
+        this.password = password;
+        this.headersLocked = headersLocked;
+        this.entries = Collections.unmodifiableList(entries);
+    }
+
+    /**
+     * Reads the archive index. A null password leaves encrypted headers locked.
+     * For archives with clear headers, entry metadata is available regardless of
+     * whether file data is encrypted.
+     */
+    public static RarArchive open(SeekableByteChannel channel, String password) throws IOException {
+        channel.position(0);
+        ByteBuffer signature = ByteBuffer.allocate(8);
+        while (signature.hasRemaining() && channel.read(signature) > 0) {
+            // Gather the signature even if the channel returns short reads.
+        }
+        List<Entry> entries = new ArrayList<>();
+        if (Rar5Reader.verifySignature(signature.array())) {
+            Rar5Reader reader = new Rar5Reader(password);
+            if (!reader.read(channel)) throw new IOException("Invalid RAR5 archive");
+            if (reader.hasEncryptedHeaders() && password == null) {
+                return new RarArchive(channel, null, true, entries);
+            }
+            if (reader.getMainArchive() == null) throw new IOException("Missing RAR5 main header");
+            if (reader.getMainArchive().isVolume()) throw new IOException("Multi-volume RAR archive");
+            for (Rar5FileBlock file : reader.getFileBlocks()) entries.add(new Entry(null, file));
+        } else {
+            Rar4HeaderParser reader = new Rar4HeaderParser();
+            boolean parsed = reader.parse(channel, password);
+            if (reader.hasEncryptedHeaders() && password == null) {
+                return new RarArchive(channel, null, true, entries);
+            }
+            if (!parsed || reader.getMainBlock() == null) throw new IOException("Invalid RAR4 archive");
+            if (reader.isVolume()) throw new IOException("Multi-volume RAR archive");
+            for (Rar4FileBlock file : reader.getFileBlocks()) entries.add(new Entry(file, null));
+        }
+        return new RarArchive(channel, password, false, entries);
+    }
+
+    public boolean areHeadersLocked() {
+        return headersLocked;
+    }
+
+    /** Entries in physical archive order. Empty while the headers are locked. */
+    public List<Entry> getEntries() {
+        return entries;
+    }
+
+    /** True if opening this entry requires a password, including its solid predecessors. */
+    public boolean requiresPassword(Entry entry) {
+        int target = indexOf(entry);
+        for (int index = startOfChain(target); index <= target; index++) {
+            if (entries.get(index).isEncrypted()) return true;
+        }
+        return false;
+    }
+
+    /**
+     * Streams one file to the caller's output without closing or flushing it.
+     * Solid predecessors are decoded internally. An IOException can occur after
+     * bytes have been written, including when final integrity checks fail.
+     */
+    public void extract(Entry entry, OutputStream output) throws IOException {
+        if (headersLocked || entry.isDirectory()) throw new IOException("RAR file entry required");
+        int target = indexOf(entry);
+        Objects.requireNonNull(output, "output");
+        if (password == null && requiresPassword(entry)) throw new IOException("RAR password required");
+        Rar4DecompressorRegistry registry = entry.rar4 == null ? null : new Rar4DecompressorRegistry();
+        Rar5LZDecoder decoder = entry.rar5 == null ? null : new Rar5LZDecoder();
+        OutputStream discard = new NullOutputStream();
+        try {
+            for (int index = startOfChain(target); index <= target; index++) {
+                Entry current = entries.get(index);
+                if (current.isDirectory()) continue;
+                OutputStream sink = index == target ? output : discard;
+                if (registry != null) decodeRar4(current.rar4, registry, sink);
+                else decodeRar5(current.rar5, decoder, sink);
+            }
+        } catch (IOException e) {
+            throw e;
+        } catch (Exception e) {
+            String detail = e.getMessage() != null ? e.getMessage() : e.getClass().getSimpleName();
+            throw new IOException("Cannot decode RAR entry: " + detail, e);
+        } finally {
+            if (decoder != null) decoder.releaseResources();
+        }
+    }
+
+    private int indexOf(Entry entry) {
+        int index = entries.indexOf(entry);
+        if (index < 0) throw new IllegalArgumentException("Entry belongs to a different archive");
+        return index;
+    }
+
+    private int startOfChain(int target) {
+        int start = target;
+        while (start > 0 && entries.get(start).isSolid()) {
+            do {
+                start--;
+            } while (start > 0 && entries.get(start).isDirectory());
+        }
+        return start;
+    }
+
+    private void decodeRar4(Rar4FileBlock file, Rar4DecompressorRegistry registry,
+                            OutputStream output) throws Exception {
+        InputStream packed = packedInput(file.getDataStart(), file.getPackedSize());
+        InputStream source = file.isEncrypted()
+            ? new Rar4DecryptInputStream(packed, Rar4Crypto.buildDecipher(password, file.getSalt()))
+            : packed;
+        CRC32 crc = new CRC32();
+        SizedOutput checked = new SizedOutput(new CrcOutputStream(output, crc), file.getUnpackedSize());
+        try (InputStream input = source) {
+            Rar4Decompressor decoder = registry.resolve(file.getCompressionMethod(), file.getRequiredVersion());
+            decoder.resetState(file.isSolid());
+            decoder.decompress(input, checked, file);
+        }
+        checked.verifySize("RAR4");
+        if (crc.getValue() != file.getCrc32()) throw new IOException("RAR4 entry checksum mismatch");
+    }
+
+    private void decodeRar5(Rar5FileBlock file, Rar5LZDecoder decoder,
+                            OutputStream output) throws Exception {
+        long packedSize = file.getDataEnd() - file.getDataStart();
+        InputStream packed = packedInput(file.getDataStart(), packedSize);
+        Rar5ExtraCrypto crypto = file.getCrypto();
+        InputStream source = packed;
+        if (crypto != null) {
+            if (crypto.getKdfIterationExponent() > MAX_KDF_EXPONENT) {
+                throw new IOException("RAR5 password derivation exceeds limit");
+            }
+            if (crypto.hasPasswordCheck() && !Rar5Crypto.verifyPassword(password, crypto)) {
+                throw new IOException("Incorrect RAR password");
+            }
+            source = new Rar5Reader(password).createDecryptingStream(file, packed);
+        }
+        CRC32 crc = new CRC32();
+        Rar5ExtraHash hash = file.getHash();
+        Blake2sp.Digest digest = hash != null && hash.isBlake2sp() ? new Blake2sp.Digest() : null;
+        OutputStream verified = file.hasCRC() ? new CrcOutputStream(output, crc) : output;
+        if (digest != null) verified = new Blake2spOutputStream(verified, digest);
+        SizedOutput checked = new SizedOutput(verified, file.getUnpackedSize());
+        try (InputStream input = source) {
+            int method = file.getCompressionMethod();
+            if (method == 0) {
+                copyStored(input, checked, file.getUnpackedSize());
+            } else {
+                long dictionary = file.getWindowSize();
+                if (method < 1 || method > 5 || dictionary < 1 || dictionary > MAX_DICTIONARY) {
+                    throw new IOException("Unsupported RAR5 compression settings");
+                }
+                if (!file.isSolid()) decoder.reset();
+                decoder.setDecoderProperties(file.getDecoderProperties());
+                decoder.decode(input, checked, packedSize, file.getUnpackedSize());
+            }
+        }
+        checked.verifySize("RAR5");
+        if (file.hasCRC()) {
+            boolean matches = crypto != null && crypto.useMAC()
+                ? Rar5Crypto.verifyCrcWithHMAC(crc.getValue(), file.getCRC(),
+                    Rar5Crypto.deriveCrcHashKeyN16_Standard(password, crypto))
+                : crc.getValue() == file.getCRC();
+            if (!matches) throw new IOException("RAR5 entry checksum mismatch");
+        }
+        if (digest != null && !digest.matches(hash.getHash())) {
+            throw new IOException("RAR5 entry BLAKE2sp mismatch");
+        }
+    }
+
+    private static void copyStored(InputStream input, OutputStream output, long remaining) throws IOException {
+        byte[] buffer = new byte[8192];
+        while (remaining > 0) {
+            int count = input.read(buffer, 0, (int) Math.min(remaining, buffer.length));
+            if (count < 0) throw new EOFException("Truncated stored RAR entry");
+            output.write(buffer, 0, count);
+            remaining -= count;
+        }
+    }
+
+    private InputStream packedInput(long start, long size) throws IOException {
+        if (start < 0 || size < 0 || start > channel.size() - size) {
+            throw new EOFException("Invalid RAR entry extent");
+        }
+        channel.position(start);
+        return new InputStream() {
+            private long remaining = size;
+            private final byte[] single = new byte[1];
+
+            @Override
+            public int read() throws IOException {
+                return read(single, 0, 1) < 0 ? -1 : single[0] & 0xff;
+            }
+
+            @Override
+            public int read(byte[] bytes, int offset, int length) throws IOException {
+                if (length == 0) return 0;
+                if (remaining == 0) return -1;
+                int count = channel.read(ByteBuffer.wrap(bytes, offset, (int) Math.min(remaining, length)));
+                if (count <= 0) throw new EOFException("Truncated RAR entry");
+                remaining -= count;
+                return count;
+            }
+        };
+    }
+
+    private static final class SizedOutput extends OutputStream {
+        private final OutputStream output;
+        private final long expected;
+        private long remaining;
+
+        SizedOutput(OutputStream output, long size) throws IOException {
+            if (size < 0) throw new IOException("Unknown RAR entry size");
+            this.output = output;
+            this.expected = size;
+            this.remaining = size;
+        }
+
+        @Override
+        public void write(int value) throws IOException {
+            consume(1);
+            output.write(value);
+        }
+
+        @Override
+        public void write(byte[] bytes, int offset, int length) throws IOException {
+            consume(length);
+            output.write(bytes, offset, length);
+        }
+
+        private void consume(int count) throws IOException {
+            if (count > remaining) throw new IOException("RAR entry exceeds its declared size");
+            remaining -= count;
+        }
+
+        void verifySize(String format) throws IOException {
+            if (remaining != 0) {
+                throw new EOFException("Truncated " + format + " entry output: expected "
+                    + expected + " bytes, decoded " + (expected - remaining));
+            }
+        }
+    }
+
+    /** An archive entry handle, valid only with the archive that returned it. */
+    public static final class Entry {
+        private final Rar4FileBlock rar4;
+        private final Rar5FileBlock rar5;
+
+        private Entry(Rar4FileBlock rar4, Rar5FileBlock rar5) {
+            this.rar4 = rar4;
+            this.rar5 = rar5;
+        }
+
+        public String getName() { return rar4 != null ? rar4.getFileName() : rar5.getFileName(); }
+        public boolean isDirectory() { return rar4 != null ? rar4.isDirectory() : rar5.isDirectory(); }
+        public boolean isEncrypted() { return rar4 != null ? rar4.isEncrypted() : rar5.isEncrypted(); }
+        public boolean isSolid() { return rar4 != null ? rar4.isSolid() : rar5.isSolid(); }
+
+        public long getUnpackedSize() {
+            if (isDirectory()) return 0;
+            return rar4 != null ? rar4.getUnpackedSize() : rar5.getUnpackedSize();
+        }
+
+        public long getModifiedTimeMillis() {
+            if (rar5 != null) return rar5.getUnixMTime() * 1000;
+            int time = (int) rar4.getFileTime();
+            if (time == 0) return 0;
+            return new GregorianCalendar(1980 + (time >>> 25), ((time >>> 21) & 15) - 1,
+                (time >>> 16) & 31, (time >>> 11) & 31, (time >>> 5) & 63,
+                (time & 31) * 2).getTimeInMillis();
+        }
+    }
+}

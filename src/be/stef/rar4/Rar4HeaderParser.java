@@ -13,10 +13,14 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
+// Modified by Twig to read archive headers through a seekable channel.
 package be.stef.rar4;
 
 import java.io.File;
 import java.io.RandomAccessFile;
+import java.io.IOException;
+import java.nio.ByteBuffer;
+import java.nio.channels.SeekableByteChannel;
 import java.util.ArrayList;
 import java.util.List;
 import javax.crypto.Cipher;
@@ -88,19 +92,36 @@ public class Rar4HeaderParser {
      * @return true if parsing succeeded
      */
     public boolean parse(RandomAccessFile raf) {
+        try {
+            return parse(raf.getChannel(), password);
+        } catch (IOException e) {
+            return false;
+        }
+    }
+
+    private static int readBytes(SeekableByteChannel channel, byte[] bytes) throws IOException {
+        ByteBuffer buffer = ByteBuffer.wrap(bytes);
+        while (buffer.hasRemaining() && channel.read(buffer) > 0) {
+            // Fill headers even when a channel returns a short read.
+        }
+        return buffer.position();
+    }
+
+    public boolean parse(SeekableByteChannel raf, String password) throws IOException {
+        this.password = password;
        try {
            blocks.clear();
            fileBlocks.clear();
            mainBlock = null;
 
            byte[] sig = new byte[Rar4Constants.SIGNATURE_LENGTH];
-           raf.seek(0);
-           if (raf.read(sig) != sig.length || !verifySignature(sig)) {
+           raf.position(0);
+           if (readBytes(raf, sig) != sig.length || !verifySignature(sig)) {
                return false;
            }
 
            long pos      = Rar4Constants.SIGNATURE_LENGTH;
-           long fileSize = raf.length();
+           long fileSize = raf.size();
            boolean encryptedHeaders = false;
 
            while (pos + 7 <= fileSize) {
@@ -110,7 +131,7 @@ public class Rar4HeaderParser {
                } else {
                    block = readBlock(raf, pos, fileSize);
                }
-               if (block == null) break;
+               if (block == null) throw new IOException("Invalid RAR4 header");
 
                blocks.add(block);
 
@@ -128,6 +149,7 @@ public class Rar4HeaderParser {
                    fileBlocks.add((Rar4FileBlock) block);
                }
 
+               if (block.getDataEnd() <= pos || block.getDataEnd() > fileSize) throw new IOException("Invalid RAR block extent");
                pos = block.getDataEnd();
 
                if (block instanceof Rar4EndBlock) break;
@@ -135,8 +157,10 @@ public class Rar4HeaderParser {
 
            return true;
 
-       } catch (Exception e) {
-           return false;
+       } catch (IOException e) {
+           throw e;
+           } catch (Exception e) {
+           throw new IOException("Invalid RAR header", e);
        }
     }
     
@@ -144,15 +168,15 @@ public class Rar4HeaderParser {
     /**
      * Reads and parses a single block at the given position.
      */
-    private Rar4Block readBlock(RandomAccessFile raf, long pos, long fileSize) {
+    private Rar4Block readBlock(SeekableByteChannel raf, long pos, long fileSize) throws IOException {
         try {
             // Read common header prefix (7 bytes minimum)
             int prefixLen = (int) Math.min(11, fileSize - pos); // 7 + 4 (addSize)
             if (prefixLen < 7) return null;
 
             byte[] prefix = new byte[prefixLen];
-            raf.seek(pos);
-            if (raf.read(prefix) < 7) return null;
+            raf.position(pos);
+            if (readBytes(raf, prefix) < 7) return null;
 
             int  type      = prefix[2] & 0xFF;
             int  flags     = ((prefix[3] & 0xFF) | ((prefix[4] & 0xFF) << 8));
@@ -162,8 +186,8 @@ public class Rar4HeaderParser {
 
             // Read full header
             byte[] headerBuf = new byte[headerSize];
-            raf.seek(pos);
-            int headerRead = raf.read(headerBuf);
+            raf.position(pos);
+            int headerRead = readBytes(raf, headerBuf);
             if (headerRead < headerSize) return null;
 
             // Additional data size
@@ -202,12 +226,15 @@ public class Rar4HeaderParser {
             // Set positions
             block.setBlockStart(pos);
             block.setDataStart(pos + headerSize);
-            block.setDataEnd(pos + headerSize + addSize);
+            block.setDataEnd(pos + headerSize + (block instanceof Rar4FileBlock
+                ? ((Rar4FileBlock) block).getPackedSize() : addSize));
 
             return block;
 
-        } catch (Exception e) {
-            return null;
+        } catch (IOException e) {
+            throw e;
+            } catch (Exception e) {
+            throw new IOException("Invalid RAR header", e);
         }
     }
 
@@ -217,14 +244,14 @@ public class Rar4HeaderParser {
      * <p>Layout: 8-byte salt, then the header encrypted with AES-128 CBC,
      * padded up to a multiple of 16 bytes.</p>
      */
-    private Rar4Block readEncryptedBlock(RandomAccessFile raf, long pos, long fileSize) {
+    private Rar4Block readEncryptedBlock(SeekableByteChannel raf, long pos, long fileSize) throws IOException {
         try {
             if (pos + 8 + 16 > fileSize) return null;
 
             // Read the salt (8 bytes, plaintext)
             byte[] salt = new byte[8];
-            raf.seek(pos);
-            if (raf.read(salt) != 8) return null;
+            raf.position(pos);
+            if (readBytes(raf, salt) != 8) return null;
 
             Cipher cipher = Rar4Crypto.buildDecipher(password, salt);
 
@@ -232,8 +259,8 @@ public class Rar4HeaderParser {
 
             // Decrypt the first 16-byte block to read the header size
             byte[] enc16 = new byte[16];
-            raf.seek(encStart);
-            if (raf.read(enc16) != 16) return null;
+            raf.position(encStart);
+            if (readBytes(raf, enc16) != 16) return null;
             byte[] first = cipher.update(enc16);
 
             int type       = first[2] & 0xFF;
@@ -248,8 +275,8 @@ public class Rar4HeaderParser {
             System.arraycopy(first, 0, headerBuf, 0, 16);
             if (padded > 16) {
                 byte[] encRest = new byte[padded - 16];
-                raf.seek(encStart + 16);
-                if (raf.read(encRest) != encRest.length) return null;
+                raf.position(encStart + 16);
+                if (readBytes(raf, encRest) != encRest.length) return null;
                 byte[] rest = cipher.update(encRest);
                 System.arraycopy(rest, 0, headerBuf, 16, rest.length);
             }
@@ -282,12 +309,15 @@ public class Rar4HeaderParser {
 
             block.setBlockStart(pos);
             block.setDataStart(pos + 8 + padded);              // file's encrypted data
-            block.setDataEnd(pos + 8 + padded + addSize);
+            block.setDataEnd(pos + 8 + padded + (block instanceof Rar4FileBlock
+                ? ((Rar4FileBlock) block).getPackedSize() : addSize));
 
             return block;
 
-        } catch (Exception e) {
-            return null;
+        } catch (IOException e) {
+            throw e;
+            } catch (Exception e) {
+            throw new IOException("Invalid RAR header", e);
         }
      }
     

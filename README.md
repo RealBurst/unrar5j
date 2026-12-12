@@ -146,6 +146,38 @@ if (Unrar5j.isEncrypted("archive.rar")) {
 }
 ```
 
+### List and stream entries from a seekable source
+
+`RarArchive` accepts a caller-owned `SeekableByteChannel`. The channel can read
+from a file or any other source that supports positioning and length. This API
+reads the headers without loading the archive into memory, and writes the chosen
+entry to a caller-owned stream.
+
+```java
+import be.stef.rar.RarArchive;
+import java.nio.channels.SeekableByteChannel;
+import java.nio.file.Files;
+import java.nio.file.Paths;
+
+// In a method with the password and OutputStream supplied by the caller:
+try (SeekableByteChannel channel = Files.newByteChannel(Paths.get("archive.rar"))) {
+    RarArchive archive = RarArchive.open(channel, password); // null if no password
+    for (RarArchive.Entry entry : archive.getEntries()) {
+        if (!entry.isDirectory() && entry.getName().equals("docs/report.txt")) {
+            archive.extract(entry, output);
+            break;
+        }
+    }
+}
+```
+
+This API supports single-volume archives and RAR5 dictionaries up to 128 MiB.
+For encrypted headers, `areHeadersLocked()` reports when the archive needs to be
+reopened with a password. Encrypted entries in a clear index can be listed
+without a password. Extraction verifies the result as it streams, so discard
+partial output if it throws. The archive does not close the channel or close
+or flush the output stream. Use separate channels for concurrent extraction.
+
 ## ExtractionResult fields
 
 | Field | Type | Description |
