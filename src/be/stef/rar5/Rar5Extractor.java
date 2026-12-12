@@ -624,7 +624,7 @@ public class Rar5Extractor {
                    progressOut = (ProgressOutputStream) targetOut;
                }
 
-               ctx.decoder.decode(input, targetOut, null, unpackedSize, null);
+               ctx.decoder.decode(input, targetOut, null, unpackedSize);
 
                if (progressOut != null) {
                    progressOut.finish();
@@ -696,7 +696,7 @@ public class Rar5Extractor {
             // Decode into an OutputStream that discards everything
             OutputStream nullOut = new NullOutputStream();
             
-            ctx.decoder.decode(input, nullOut, null, unpackedSize, null);
+            ctx.decoder.decode(input, nullOut, null, unpackedSize);
         } catch (Exception e) {
             System.err.println("Warning: failed to decode skipped solid file: " + file.getFileName());
         }
