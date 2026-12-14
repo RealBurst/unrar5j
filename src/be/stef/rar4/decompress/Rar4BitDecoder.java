@@ -56,6 +56,7 @@ public class Rar4BitDecoder {
 
     /** Underlying compressed data stream. */
     private InputStream stream;
+    private boolean eof;
 
     public Rar4BitDecoder() {
         buf = new byte[BUF_CAPACITY + 8]; // +8 safety margin for multi-byte reads
@@ -69,6 +70,7 @@ public class Rar4BitDecoder {
      */
     public void init(InputStream stream) throws IOException {
        this.stream = stream;
+       eof = false;
        bytePos   = 0;
        bitOffset = 0;
        bufEnd    = 0;
@@ -98,9 +100,16 @@ public class Rar4BitDecoder {
         bytePos = 0;
         bufEnd  = remaining;
 
-        int toRead    = BUF_CAPACITY - remaining;
-        int bytesRead = stream.read(buf, remaining, toRead);
-        if (bytesRead > 0) bufEnd += bytesRead;
+        // The refill threshold assumes a full buffer unless the stream reached EOF.
+        while (!eof && bufEnd < BUF_CAPACITY) {
+            int count = stream.read(buf, bufEnd, BUF_CAPACITY - bufEnd);
+            if (count < 0) {
+                eof = true;
+                break;
+            }
+            if (count == 0) throw new IOException("RAR4 input made no progress");
+            bufEnd += count;
+        }
 
         return bufEnd > 0;
     }
@@ -123,10 +132,11 @@ public class Rar4BitDecoder {
      *
      * <p>Equivalent to WinRAR's {@code getbits()} internal function.</p>
      */
-    public int peek16() {
-        int b0 = bytePos     < buf.length ? (buf[bytePos]     & 0xFF) : 0;
-        int b1 = bytePos + 1 < buf.length ? (buf[bytePos + 1] & 0xFF) : 0;
-        int b2 = bytePos + 2 < buf.length ? (buf[bytePos + 2] & 0xFF) : 0;
+    public int peek16() throws IOException {
+        ensureLookahead(3);
+        int b0 = bytePos     < bufEnd ? (buf[bytePos]     & 0xFF) : 0;
+        int b1 = bytePos + 1 < bufEnd ? (buf[bytePos + 1] & 0xFF) : 0;
+        int b2 = bytePos + 2 < bufEnd ? (buf[bytePos + 2] & 0xFF) : 0;
         return (((b0 << 16) | (b1 << 8) | b2) >>> (8 - bitOffset)) & 0xFFFF;
     }
 
@@ -136,13 +146,19 @@ public class Rar4BitDecoder {
      *
      * <p>Equivalent to WinRAR's {@code fgetbits()} internal function.</p>
      */
-    public long peek32() {
-        int b0 = bytePos     < buf.length ? (buf[bytePos]     & 0xFF) : 0;
-        int b1 = bytePos + 1 < buf.length ? (buf[bytePos + 1] & 0xFF) : 0;
-        int b2 = bytePos + 2 < buf.length ? (buf[bytePos + 2] & 0xFF) : 0;
-        int b3 = bytePos + 3 < buf.length ? (buf[bytePos + 3] & 0xFF) : 0;
+    public long peek32() throws IOException {
+        ensureLookahead(4);
+        int b0 = bytePos     < bufEnd ? (buf[bytePos]     & 0xFF) : 0;
+        int b1 = bytePos + 1 < bufEnd ? (buf[bytePos + 1] & 0xFF) : 0;
+        int b2 = bytePos + 2 < bufEnd ? (buf[bytePos + 2] & 0xFF) : 0;
+        int b3 = bytePos + 3 < bufEnd ? (buf[bytePos + 3] & 0xFF) : 0;
         long combined = (((long)b0 << 24) | ((long)b1 << 16) | ((long)b2 << 8) | b3);
         return (combined >>> (8 - bitOffset)) & 0xFFFFFFFFL;
+    }
+
+    private void ensureLookahead(int bytes) throws IOException {
+        // Huffman table decoding can consume more than the outer loop's refill margin.
+        if (!eof && bytePos + bytes > bufEnd) refill();
     }
 
     // -------------------------------------------------------------------------
@@ -166,7 +182,7 @@ public class Rar4BitDecoder {
      * @param n number of bits to read (1-16)
      * @return the bit value
      */
-    public int readBits(int n) {
+    public int readBits(int n) throws IOException {
         int val = peek16() >>> (16 - n);
         skip(n);
         return val;
