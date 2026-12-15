@@ -440,6 +440,15 @@ public final class Rar5Crypto {
     }
     
     
+    public static boolean verifyBlake2sp(byte[] digest, byte[] expected, String password, Rar5ExtraCrypto crypto) throws Exception {
+        if (crypto != null && crypto.useMAC()) {
+            Mac hmac = Mac.getInstance("HmacSHA256");
+            hmac.init(new SecretKeySpec(deriveCrcHashKeyN16_Standard(password, crypto), "HmacSHA256"));
+            digest = hmac.doFinal(digest);
+        }
+        return java.util.Arrays.equals(digest, expected);
+    }
+
     /**
      * Derives encryption and Hash keys from a password and crypto parameters.
      * Used for crypted files / clear headers. Thank's to Dmitry Glavatskikh (7-zip forum ;-) )
