@@ -19,7 +19,6 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
 import java.util.Arrays;
-import javax.swing.JProgressBar;
 import be.stef.rar.exceptions.RarCorruptedDataException;
 import be.stef.rar.util.ByteBuffer;
 import be.stef.rar5.Rar5Constants;
@@ -46,7 +45,7 @@ import be.stef.rar5.Rar5Constants;
  * Rar5LZDecoder decoder = new Rar5LZDecoder();
  * byte[] properties = Rar5PropertyEncoder.encodeWindowSize(windowSize, solid, v7);
  * decoder.setDecoderProperties(properties);
- * decoder.decode(inputStream, outputStream, null, unpackSize, null);
+ * decoder.decode(inputStream, outputStream, null, unpackSize);
  * </pre>
  * 
  * <h3>Thread Safety:</h3>
@@ -78,9 +77,6 @@ public class Rar5LZDecoder {
     private byte[] inputBuf;
     private long unpackedSize;
     private boolean isUnpackedSizeDefined;
-    private JProgressBar mainProgressBar;
-    private long progressPack;
-    private long progressUnpack;
     private InputStream inputStream;
     private OutputStream outputStream;
     private boolean isWriteError;
@@ -557,15 +553,6 @@ public class Rar5LZDecoder {
      * @throws RarCorruptedDataException if table data is malformed
      */
     private void readHuffmanTables(Rar5BitDecoder bitStream) throws IOException {
-        if (mainProgressBar != null) {
-            long packSize = bitStream.getProcessedSize();
-            if (packSize - progressPack >= (1 << 24) ||
-                writtenFileSize - progressUnpack >= (1 << 26)) {
-                progressPack = packSize;
-                progressUnpack = writtenFileSize;
-            }
-        }
-
         bitStream.prepare();
         int flags = bitStream.readByteInAligned() & 0xFF;
         int checkSum = bitStream.readByteInAligned() & 0xFF;
@@ -1152,13 +1139,12 @@ public class Rar5LZDecoder {
      * @param unpackedOutputStream the output stream for decompressed data
      * @param packedSize the compressed size (can be null if unknown, currently unused)
      * @param unpackedSizeParam the expected uncompressed size (can be null if unknown)
-     * @param progressBar optional progress bar for UI feedback (can be null)
      * @throws IOException if an I/O error occurs during reading or writing
      * @throws RarCorruptedDataException if the archive data is corrupted or malformed
      * @throws UnsupportedOperationException if an unsupported filter type is encountered
      * @throws OutOfMemoryError if memory allocation fails for buffers
      */
-    public void decode(InputStream packedInputStream, OutputStream unpackedOutputStream, Long packedSize, Long unpackedSizeParam, JProgressBar progressBar) throws IOException {
+    public void decode(InputStream packedInputStream, OutputStream unpackedOutputStream, Long packedSize, Long unpackedSizeParam) throws IOException {
         long curLzSize = lzSize + windowPos;
         
         if (window == null || !isSolid || !wasInitialized || 
@@ -1253,9 +1239,6 @@ public class Rar5LZDecoder {
 
         inputStream = packedInputStream;
         outputStream = unpackedOutputStream;
-        mainProgressBar = progressBar;
-        progressPack = 0;
-        progressUnpack = 0;
 
         processFile();
 
