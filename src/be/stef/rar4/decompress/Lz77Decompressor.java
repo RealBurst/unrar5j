@@ -148,7 +148,16 @@ public class Lz77Decompressor implements Rar4Decompressor {
 
     @Override
     public void decompress(InputStream input, OutputStream out, Rar4FileBlock file) throws IOException {
-        this.output       = out;
+        output = out;
+        try {
+            decodeFile(input, file);
+        } finally {
+            reader.detachStream();
+            output = null;
+        }
+    }
+
+    private void decodeFile(InputStream input, Rar4FileBlock file) throws IOException {
         this.unpackedSize = file.getUnpackedSize();
         this.produced     = 0;
         this.written      = 0;

@@ -158,7 +158,18 @@ public class Rar5Reader {
             byte[] headerKey = null;
             
             while (pos + 4 < fileLength) {
-                Rar5Block block = headerKey == null ? readBlock(raf, pos, strict) : readEncryptedBlock(raf, pos, headerKey);
+                Rar5Block block;
+                if (headerKey == null) {
+                    block = readBlock(raf, pos, strict);
+                } else {
+                    try {
+                        block = readEncryptedBlock(raf, pos, headerKey);
+                    } catch (IOException e) {
+                        // Require at least one verified header before partial recovery.
+                        if (strict || mainArchive == null) throw e;
+                        break;
+                    }
+                }
                 if (block == null) {
                     if (strict) throw new IOException("Invalid RAR5 header");
                     break;

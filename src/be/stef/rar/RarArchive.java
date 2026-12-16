@@ -63,6 +63,7 @@ public final class RarArchive {
         this.password = password;
         this.headersLocked = headersLocked;
         this.entries = Collections.unmodifiableList(entries);
+        Entry previousFile = null;
         int chainStart = 0;
         boolean chainEncrypted = false;
         for (int index = 0; index < entries.size(); index++) {
@@ -72,7 +73,10 @@ public final class RarArchive {
                 if (!entry.isSolid()) {
                     chainStart = index;
                     chainEncrypted = false;
+                } else if (previousFile != null) {
+                    previousFile.hasSolidSuccessor = true;
                 }
+                previousFile = entry;
                 chainEncrypted |= entry.isEncrypted();
             }
             entry.chainStart = chainStart;
@@ -126,7 +130,7 @@ public final class RarArchive {
     /** True if opening this entry requires a password, including its solid predecessors. */
     public boolean requiresPassword(Entry entry) {
         indexOf(entry);
-        return !entry.isEmptyRar5() && entry.chainEncrypted;
+        return entry.isEmptyRar5() ? entry.isEncrypted() : entry.chainEncrypted;
     }
 
     /**
@@ -139,7 +143,17 @@ public final class RarArchive {
         int target = indexOf(entry);
         Objects.requireNonNull(output, "output");
         if (password == null && requiresPassword(entry)) throw new IOException("RAR password required");
-        if (entry.isEmptyRar5()) return;
+        if (entry.isEmptyRar5()) {
+            // Verify the empty payload independently of the solid dictionary.
+            try {
+                decodeRar5(entry.rar5, null, output);
+            } catch (IOException e) {
+                throw e;
+            } catch (Exception e) {
+                throw new IOException("Cannot verify empty RAR5 entry", e);
+            }
+            return;
+        }
         int start = entry.chainStart;
         if (lastDecoded >= start && lastDecoded < target) {
             start = lastDecoded + 1;
@@ -169,7 +183,7 @@ public final class RarArchive {
             String detail = e.getMessage() != null ? e.getMessage() : e.getClass().getSimpleName();
             throw new IOException("Cannot decode RAR entry: " + detail, e);
         } finally {
-            if (!complete) resetDecoder();
+            if (!complete || !entry.hasSolidSuccessor) resetDecoder();
         }
     }
 
@@ -209,7 +223,7 @@ public final class RarArchive {
     private void decodeRar5(Rar5FileBlock file, Rar5LZDecoder decoder,
                             OutputStream output) throws Exception {
         long packedSize = file.getDataEnd() - file.getDataStart();
-        if (packedSize == 0 && file.getUnpackedSize() == 0) return;
+        boolean empty = packedSize == 0 && file.getUnpackedSize() == 0;
         InputStream packed = packedInput(file.getDataStart(), packedSize);
         Rar5ExtraCrypto crypto = file.getCrypto();
         InputStream source = packed;
@@ -242,7 +256,7 @@ public final class RarArchive {
         SizedOutput checked = new SizedOutput(verified, file.getUnpackedSize());
         try (InputStream input = source) {
             int method = file.getCompressionMethod();
-            if (method == 0) {
+            if (empty || method == 0) {
                 copyStored(input, checked, file.getUnpackedSize());
             } else {
                 long dictionary = file.getWindowSize();
@@ -352,6 +366,7 @@ public final class RarArchive {
         private int index;
         private int chainStart;
         private boolean chainEncrypted;
+        private boolean hasSolidSuccessor;
 
         private Entry(Rar4FileBlock rar4, Rar5FileBlock rar5) {
             this.rar4 = rar4;

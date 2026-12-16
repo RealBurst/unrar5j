@@ -56,6 +56,10 @@ public class Rar4BitDecoder {
 
     /** Underlying compressed data stream. */
     private InputStream stream;
+
+    void detachStream() {
+        stream = null;
+    }
     private boolean eof;
 
     public Rar4BitDecoder() {
