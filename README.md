@@ -176,7 +176,9 @@ For encrypted headers, `areHeadersLocked()` reports when the archive needs to be
 reopened with a password. Encrypted entries in a clear index can be listed
 without a password. Extraction verifies the result as it streams, so discard
 partial output if it throws. The archive does not close the channel or close
-or flush the output stream. Use separate channels for concurrent extraction.
+or flush the output stream. Extracting entries in archive order reuses solid
+decoder state. Use separate channels and archive instances for concurrent
+extraction.
 
 ## ExtractionResult fields
 

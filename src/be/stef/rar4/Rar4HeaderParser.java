@@ -13,7 +13,7 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
-// Modified by Twig to read archive headers through a seekable channel.
+// Seekable archive header reading added by dev2ex.
 package be.stef.rar4;
 
 import java.io.File;
@@ -93,7 +93,7 @@ public class Rar4HeaderParser {
      */
     public boolean parse(RandomAccessFile raf) {
         try {
-            return parse(raf.getChannel(), password);
+            return parse(raf.getChannel(), password, false);
         } catch (IOException e) {
             return false;
         }
@@ -108,6 +108,11 @@ public class Rar4HeaderParser {
     }
 
     public boolean parse(SeekableByteChannel raf, String password) throws IOException {
+        return parse(raf, password, true);
+    }
+
+    private boolean parse(SeekableByteChannel raf, String password, boolean strict)
+            throws IOException {
         this.password = password;
        try {
            blocks.clear();
@@ -127,11 +132,14 @@ public class Rar4HeaderParser {
            while (pos + 7 <= fileSize) {
                Rar4Block block;
                if (encryptedHeaders) {
-                   block = readEncryptedBlock(raf, pos, fileSize);
+                   block = readEncryptedBlock(raf, pos, fileSize, strict);
                } else {
-                   block = readBlock(raf, pos, fileSize);
+                   block = readBlock(raf, pos, fileSize, strict);
                }
-               if (block == null) throw new IOException("Invalid RAR4 header");
+               if (block == null) {
+                   if (strict) throw new IOException("Invalid RAR4 header");
+                   break;
+               }
 
                blocks.add(block);
 
@@ -149,7 +157,10 @@ public class Rar4HeaderParser {
                    fileBlocks.add((Rar4FileBlock) block);
                }
 
-               if (block.getDataEnd() <= pos || block.getDataEnd() > fileSize) throw new IOException("Invalid RAR block extent");
+               if (block.getDataEnd() <= pos || (strict && block.getDataEnd() > fileSize)) {
+                   if (strict) throw new IOException("Invalid RAR block extent");
+                   break;
+               }
                pos = block.getDataEnd();
 
                if (block instanceof Rar4EndBlock) break;
@@ -157,10 +168,10 @@ public class Rar4HeaderParser {
 
            return true;
 
-       } catch (IOException e) {
-           throw e;
-           } catch (Exception e) {
-           throw new IOException("Invalid RAR header", e);
+       } catch (Exception e) {
+           if (!strict) return false;
+           if (e instanceof IOException) throw (IOException) e;
+           throw new IOException("Invalid RAR4 header", e);
        }
     }
     
@@ -168,7 +179,7 @@ public class Rar4HeaderParser {
     /**
      * Reads and parses a single block at the given position.
      */
-    private Rar4Block readBlock(SeekableByteChannel raf, long pos, long fileSize) throws IOException {
+    private Rar4Block readBlock(SeekableByteChannel raf, long pos, long fileSize, boolean strict) throws IOException {
         try {
             // Read common header prefix (7 bytes minimum)
             int prefixLen = (int) Math.min(11, fileSize - pos); // 7 + 4 (addSize)
@@ -231,10 +242,10 @@ public class Rar4HeaderParser {
 
             return block;
 
-        } catch (IOException e) {
-            throw e;
-            } catch (Exception e) {
-            throw new IOException("Invalid RAR header", e);
+        } catch (Exception e) {
+            if (!strict) return null;
+            if (e instanceof IOException) throw (IOException) e;
+            throw new IOException("Invalid RAR4 header", e);
         }
     }
 
@@ -244,7 +255,7 @@ public class Rar4HeaderParser {
      * <p>Layout: 8-byte salt, then the header encrypted with AES-128 CBC,
      * padded up to a multiple of 16 bytes.</p>
      */
-    private Rar4Block readEncryptedBlock(SeekableByteChannel raf, long pos, long fileSize) throws IOException {
+    private Rar4Block readEncryptedBlock(SeekableByteChannel raf, long pos, long fileSize, boolean strict) throws IOException {
         try {
             if (pos + 8 + 16 > fileSize) return null;
 
@@ -314,10 +325,10 @@ public class Rar4HeaderParser {
 
             return block;
 
-        } catch (IOException e) {
-            throw e;
-            } catch (Exception e) {
-            throw new IOException("Invalid RAR header", e);
+        } catch (Exception e) {
+            if (!strict) return null;
+            if (e instanceof IOException) throw (IOException) e;
+            throw new IOException("Invalid RAR4 header", e);
         }
      }
     

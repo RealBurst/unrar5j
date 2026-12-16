@@ -13,7 +13,7 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
-// Modified by Twig to read archive headers through a seekable channel.
+// Seekable archive header reading added by dev2ex.
 package be.stef.rar5;
 
 import java.io.File;
@@ -117,7 +117,7 @@ public class Rar5Reader {
      */
     public boolean read(RandomAccessFile raf) {
         try {
-            return read(raf.getChannel());
+            return read(raf.getChannel(), false);
         } catch (IOException e) {
             return false;
         }
@@ -132,6 +132,11 @@ public class Rar5Reader {
     }
 
     public boolean read(SeekableByteChannel raf) throws IOException {
+        return read(raf, true);
+    }
+
+    private boolean read(SeekableByteChannel raf, boolean strict)
+            throws IOException {
 
         try {
             // Clear previous state
@@ -153,8 +158,11 @@ public class Rar5Reader {
             byte[] headerKey = null;
             
             while (pos + 4 < fileLength) {
-                Rar5Block block = headerKey == null ? readBlock(raf, pos) : readEncryptedBlock(raf, pos, headerKey);
-                if (block == null) throw new IOException("Invalid RAR5 header");
+                Rar5Block block = headerKey == null ? readBlock(raf, pos, strict) : readEncryptedBlock(raf, pos, headerKey);
+                if (block == null) {
+                    if (strict) throw new IOException("Invalid RAR5 header");
+                    break;
+                }
                 
                 blocks.add(block);
                 
@@ -173,7 +181,10 @@ public class Rar5Reader {
                 }
                 
                 // Advance position
-                if (block.getDataEnd() <= pos || block.getDataEnd() > fileLength) throw new IOException("Invalid RAR block extent");
+                if (block.getDataEnd() <= pos || (strict && block.getDataEnd() > fileLength)) {
+                    if (strict) throw new IOException("Invalid RAR block extent");
+                    break;
+                }
                 pos = block.getDataEnd();
                 
                 // Stop at End of Archive
@@ -184,10 +195,10 @@ public class Rar5Reader {
             
             return true;
             
-        } catch (IOException e) {
-            throw e;
-            } catch (RuntimeException e) {
-            throw new IOException("Invalid RAR header", e);
+        } catch (Exception e) {
+            if (!strict) return false;
+            if (e instanceof IOException) throw (IOException) e;
+            throw new IOException("Invalid RAR5 header", e);
         }
     }
     
@@ -352,7 +363,7 @@ public class Rar5Reader {
      * Reads a single block from the archive using RandomAccessFile.
      * Only reads header data, not the compressed file data.
      */
-    private Rar5Block readBlock(SeekableByteChannel raf, long pos) throws IOException {
+    private Rar5Block readBlock(SeekableByteChannel raf, long pos, boolean strict) throws IOException {
         try {
             long blockStart = pos;
             raf.position(pos);
@@ -392,7 +403,9 @@ public class Rar5Reader {
             long headerDataEnd = headerDataStart + headerSize;
             
             return parseBlock(headerData, blockStart, headerDataStart, headerDataEnd, crc32);
-        } catch (RuntimeException e) {
+        } catch (Exception e) {
+            if (!strict) return null;
+            if (e instanceof IOException) throw (IOException) e;
             throw new IOException("Invalid RAR5 header", e);
         }
     }
