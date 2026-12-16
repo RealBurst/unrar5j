@@ -40,14 +40,14 @@ A pure Java RAR extractor (RAR4 and RAR5) with no native dependencies.
 <dependency>
   <groupId>io.github.realburst</groupId>
   <artifactId>unrar5j</artifactId>
-  <version>2.0.3</version>
+  <version>2.1.0</version>
 </dependency>
 ```
 
 ### Gradle
 
 ```groovy
-implementation 'io.github.realburst:unrar5j:2.0.3'
+implementation 'io.github.realburst:unrar5j:2.1.0'
 ```
 
 ## Command Line Usage
