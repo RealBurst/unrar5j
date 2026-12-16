@@ -13,14 +13,24 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
+// Seekable archive header reading added by dev2ex.
 package be.stef.rar5;
 
 import java.io.File;
 import java.io.InputStream;
 import java.io.RandomAccessFile;
+import java.io.IOException;
+import java.nio.ByteBuffer;
+import java.nio.channels.SeekableByteChannel;
+import java.util.Arrays;
+import java.util.zip.CRC32;
+import javax.crypto.Cipher;
+import javax.crypto.spec.IvParameterSpec;
+import javax.crypto.spec.SecretKeySpec;
 import java.util.ArrayList;
 import java.util.List;
 import be.stef.rar.util.Utils;
+import be.stef.rar.exceptions.RarDecryptException;
 import be.stef.rar.util.VInt;
 import be.stef.rar.util.VIntReader;
 import be.stef.rar5.blocks.Rar5Block;
@@ -107,6 +117,28 @@ public class Rar5Reader {
      */
     public boolean read(RandomAccessFile raf) {
         try {
+            return read(raf.getChannel(), false);
+        } catch (IOException e) {
+            return false;
+        }
+    }
+
+    private static int readBytes(SeekableByteChannel channel, byte[] bytes) throws IOException {
+        ByteBuffer buffer = ByteBuffer.wrap(bytes);
+        while (buffer.hasRemaining() && channel.read(buffer) > 0) {
+            // Fill headers even when a channel returns a short read.
+        }
+        return buffer.position();
+    }
+
+    public boolean read(SeekableByteChannel raf) throws IOException {
+        return read(raf, true);
+    }
+
+    private boolean read(SeekableByteChannel raf, boolean strict)
+            throws IOException {
+
+        try {
             // Clear previous state
             blocks.clear();
             fileBlocks.clear();
@@ -116,17 +148,30 @@ public class Rar5Reader {
             
             // Verify signature
             byte[] signature = new byte[Rar5Constants.RAR5_SIGNATURE.length];
-            raf.seek(0);
-            if (raf.read(signature) != signature.length || !verifySignature(signature)) {
+            raf.position(0);
+            if (readBytes(raf, signature) != signature.length || !verifySignature(signature)) {
                 return false;
             }
             
             long pos = Rar5Constants.RAR5_SIGNATURE.length;
-            long fileLength = raf.length();
+            long fileLength = raf.size();
+            byte[] headerKey = null;
             
             while (pos + 4 < fileLength) {
-                Rar5Block block = readBlock(raf, pos);
+                Rar5Block block;
+                if (headerKey == null) {
+                    block = readBlock(raf, pos, strict);
+                } else {
+                    try {
+                        block = readEncryptedBlock(raf, pos, headerKey);
+                    } catch (IOException e) {
+                        // Require at least one verified header before partial recovery.
+                        if (strict || mainArchive == null) throw e;
+                        break;
+                    }
+                }
                 if (block == null) {
+                    if (strict) throw new IOException("Invalid RAR5 header");
                     break;
                 }
                 
@@ -140,10 +185,17 @@ public class Rar5Reader {
                 } else if (block instanceof Rar5FileBlock) {
                     fileBlocks.add((Rar5FileBlock) block);
                 } else if (block instanceof Rar5EncryptionBlock) {
+                    if (pos != Rar5Constants.RAR5_SIGNATURE.length) throw new IOException("Unexpected encryption header");
                     encryptionBlock = (Rar5EncryptionBlock) block;
+                    if (password == null) break;
+                    headerKey = deriveHeaderKey();
                 }
                 
                 // Advance position
+                if (block.getDataEnd() <= pos || (strict && block.getDataEnd() > fileLength)) {
+                    if (strict) throw new IOException("Invalid RAR block extent");
+                    break;
+                }
                 pos = block.getDataEnd();
                 
                 // Stop at End of Archive
@@ -155,7 +207,9 @@ public class Rar5Reader {
             return true;
             
         } catch (Exception e) {
-            return false;
+            if (!strict) return false;
+            if (e instanceof IOException) throw (IOException) e;
+            throw new IOException("Invalid RAR5 header", e);
         }
     }
     
@@ -320,15 +374,15 @@ public class Rar5Reader {
      * Reads a single block from the archive using RandomAccessFile.
      * Only reads header data, not the compressed file data.
      */
-    private Rar5Block readBlock(RandomAccessFile raf, long pos) {
+    private Rar5Block readBlock(SeekableByteChannel raf, long pos, boolean strict) throws IOException {
         try {
             long blockStart = pos;
-            raf.seek(pos);
+            raf.position(pos);
             
             // Read header into buffer (headers are small, 4KB is plenty)
             // First read just enough to get CRC + header size
             byte[] prefix = new byte[16];
-            int prefixRead = raf.read(prefix);
+            int prefixRead = readBytes(raf, prefix);
             if (prefixRead < 7) {
                 return null;
             }
@@ -346,11 +400,12 @@ public class Rar5Reader {
             offset += headerSizeVInt.length;
             
             // Now read the full header data
+            if (headerSize <= 0 || headerSize > MAX_HEADER_SIZE) return null;
             int headerDataLength = (int) headerSize;
             byte[] headerData = new byte[headerDataLength];
             
-            raf.seek(pos + 4 + headerSizeVInt.length);
-            int headerRead = raf.read(headerData);
+            raf.position(pos + 4 + headerSizeVInt.length);
+            int headerRead = readBytes(raf, headerData);
             if (headerRead < headerDataLength) {
                 return null;
             }
@@ -358,62 +413,124 @@ public class Rar5Reader {
             long headerDataStart = pos + 4 + headerSizeVInt.length;
             long headerDataEnd = headerDataStart + headerSize;
             
-            // Peek type to create appropriate block object
-            VInt typeVInt = VIntReader.read(headerData, 0, headerDataLength);
-            if (typeVInt == null) {
-                return null;
-            }
-            int type = (int) typeVInt.value;
-            
-            // Create block based on type
-            Rar5Block block;
-            switch (type) {
-                case Rar5Constants.BLOCK_TYPE_MAIN_ARCHIVE:
-                    block = new Rar5MainArchiveBlock();
-                    break;
-                case Rar5Constants.BLOCK_TYPE_FILE:
-                    block = new Rar5FileBlock();
-                    break;
-                case Rar5Constants.BLOCK_TYPE_SERVICE:
-                    block = new Rar5ServiceBlock();
-                    break;
-                case Rar5Constants.BLOCK_TYPE_ARC_ENCRYPT:
-                    block = new Rar5EncryptionBlock();
-                    break;
-                case Rar5Constants.BLOCK_TYPE_END_OF_ARC:
-                    block = new Rar5EndBlock();
-                    break;
-                default:
-                    return null;
-            }
-            
-            // Parse common header (relative to headerData buffer)
-            int commonEnd = block.parseCommonHeader(headerData, 0, headerDataLength);
-            if (commonEnd < 0) {
-                return null;
-            }
-            
-            // Parse specific data
-            if (!block.parseSpecificData(headerData, commonEnd, headerDataLength)) {
-                return null;
-            }
-            
-            // Store positions (absolute file positions)
-            block.setBlockStartPosition(blockStart);
-            block.setHeaderDataStart(headerDataStart);
-            block.setDataStart(headerDataEnd);
-            block.setDataEnd(headerDataEnd + block.getDataSize());
-            block.setCrc32(crc32);
-            block.setHeaderSize(headerSize);
-            
-            return block;
-            
+            return parseBlock(headerData, blockStart, headerDataStart, headerDataEnd, crc32);
         } catch (Exception e) {
-            return null;
+            if (!strict) return null;
+            if (e instanceof IOException) throw (IOException) e;
+            throw new IOException("Invalid RAR5 header", e);
         }
     }
-    
-    
+
+
+    private static final int MAX_HEADER_SIZE = 2 * 1024 * 1024;
+
+    private byte[] deriveHeaderKey() throws IOException {
+        int exponent = encryptionBlock.getKdfIterationExponent();
+        if (encryptionBlock.getAlgorithm() != 0 || exponent > 24) {
+            throw new IOException("Unsupported RAR5 header encryption settings");
+        }
+        try {
+            Rar5ExtraCrypto crypto = Rar5ExtraCrypto.createForArchiveEncryption(
+                encryptionBlock.getAlgorithm(), encryptionBlock.getCryptoFlags(),
+                exponent, encryptionBlock.getSalt(), encryptionBlock.getPasswordCheck());
+            if (crypto.hasPasswordCheck() && !Rar5Crypto.verifyPassword(password, crypto)) {
+                throw new RarDecryptException("Incorrect RAR password");
+            }
+            return Rar5Crypto.deriveKey(password, crypto.getSalt(), exponent);
+        } catch (Exception e) {
+            throw new IOException("Cannot decrypt RAR5 headers", e);
+        }
+    }
+
+    private Rar5Block readEncryptedBlock(SeekableByteChannel channel, long pos, byte[] key) throws IOException {
+        byte[] iv = new byte[16];
+        byte[] first = new byte[16];
+        channel.position(pos);
+        if (readBytes(channel, iv) != iv.length || readBytes(channel, first) != first.length) {
+            throw new IOException("Truncated encrypted RAR5 header");
+        }
+        try {
+            Cipher cipher = Cipher.getInstance("AES/CBC/NoPadding");
+            cipher.init(Cipher.DECRYPT_MODE, new SecretKeySpec(key, "AES"), new IvParameterSpec(iv));
+            byte[] prefix = cipher.doFinal(first);
+            VInt size = VIntReader.read(prefix, 4, prefix.length);
+            if (size == null || size.value <= 0 || size.value > MAX_HEADER_SIZE) {
+                throw new IOException("Invalid encrypted RAR5 header size");
+            }
+            int start = 4 + size.length;
+            int end = start + (int) size.value;
+            byte[] encrypted = new byte[(end + 15) & ~15];
+            channel.position(pos + iv.length);
+            if (readBytes(channel, encrypted) != encrypted.length) {
+                throw new IOException("Truncated encrypted RAR5 header");
+            }
+            byte[] clear = cipher.doFinal(encrypted);
+            long expectedCrc = Utils.readUInt32LE(clear, 0);
+            CRC32 crc = new CRC32();
+            crc.update(clear, 4, end - 4);
+            if (crc.getValue() != expectedCrc) throw new IOException("Invalid encrypted RAR5 header checksum");
+            return parseBlock(Arrays.copyOfRange(clear, start, end), pos, pos + iv.length,
+                pos + iv.length + encrypted.length, expectedCrc);
+        } catch (java.security.GeneralSecurityException e) {
+            throw new IOException("Cannot decrypt RAR5 header", e);
+        }
+    }
+
+    private Rar5Block parseBlock(byte[] headerData, long blockStart, long headerDataStart,
+                                 long headerDataEnd, long crc32) {
+        int headerDataLength = headerData.length;
+        long headerSize = headerDataLength;
+        // Peek type to create appropriate block object
+        VInt typeVInt = VIntReader.read(headerData, 0, headerDataLength);
+        if (typeVInt == null) {
+            return null;
+        }
+        int type = (int) typeVInt.value;
+
+        // Create block based on type
+        Rar5Block block;
+        switch (type) {
+            case Rar5Constants.BLOCK_TYPE_MAIN_ARCHIVE:
+                block = new Rar5MainArchiveBlock();
+                break;
+            case Rar5Constants.BLOCK_TYPE_FILE:
+                block = new Rar5FileBlock();
+                break;
+            case Rar5Constants.BLOCK_TYPE_SERVICE:
+                block = new Rar5ServiceBlock();
+                break;
+            case Rar5Constants.BLOCK_TYPE_ARC_ENCRYPT:
+                block = new Rar5EncryptionBlock();
+                break;
+            case Rar5Constants.BLOCK_TYPE_END_OF_ARC:
+                block = new Rar5EndBlock();
+                break;
+            default:
+                return null;
+        }
+
+        // Parse common header (relative to headerData buffer)
+        int commonEnd = block.parseCommonHeader(headerData, 0, headerDataLength);
+        if (commonEnd < 0) {
+            return null;
+        }
+
+        // Parse specific data
+        if (!block.parseSpecificData(headerData, commonEnd, headerDataLength)) {
+            return null;
+        }
+
+        // Store positions (absolute file positions)
+        block.setBlockStartPosition(blockStart);
+        block.setHeaderDataStart(headerDataStart);
+        block.setDataStart(headerDataEnd);
+        block.setDataEnd(headerDataEnd + block.getDataSize());
+        block.setCrc32(crc32);
+        block.setHeaderSize(headerSize);
+
+        return block;
+    }
+
     /**
      * Decrypts the compressed data of an encrypted file.
      * 

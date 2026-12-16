@@ -1240,7 +1240,13 @@ public class Rar5LZDecoder {
         inputStream = packedInputStream;
         outputStream = unpackedOutputStream;
 
-        processFile();
+        try {
+            processFile();
+        } finally {
+            reusableBitStream.setStream(null);
+            inputStream = null;
+            outputStream = null;
+        }
 
         if (isUnsupportedFilter) {
             throw new UnsupportedOperationException("Unsupported RAR5 filter type");
