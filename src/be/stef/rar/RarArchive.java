@@ -19,7 +19,7 @@ import be.stef.rar4.decompress.Rar4DecompressorRegistry;
 import be.stef.rar5.Rar5Reader;
 import be.stef.rar5.blocks.Rar5FileBlock;
 import be.stef.rar5.crypto.Rar5Crypto;
-import be.stef.rar5.decompress.Rar5LZDecoder;
+import be.stef.rar5.decompress.Rar5Unpacker;
 import be.stef.rar5.extra.Rar5ExtraCrypto;
 import be.stef.rar5.extra.Rar5ExtraHash;
 
@@ -45,7 +45,7 @@ import java.util.zip.CRC32;
  * this archive. Use a separate channel and archive for concurrent reads.
  */
 public final class RarArchive {
-    private static final long MAX_DICTIONARY = 128L * 1024 * 1024;
+    private static final long MAX_DICTIONARY = 1L << 40;
     private static final int MAX_KDF_EXPONENT = 24;
 
     private final SeekableByteChannel channel;
@@ -54,8 +54,9 @@ public final class RarArchive {
     private final List<Entry> entries;
     private final Map<String, DerivedKeys> derivedKeys = new HashMap<>();
     private Rar4DecompressorRegistry registry;
-    private Rar5LZDecoder decoder;
+    private Rar5Unpacker decoder;
     private int lastDecoded = -1;
+    private long maxWindowSize;
 
     private RarArchive(SeekableByteChannel channel, String password, boolean headersLocked,
                        List<Entry> entries) {
@@ -118,6 +119,29 @@ public final class RarArchive {
         return new RarArchive(channel, password, false, entries);
     }
 
+    /**
+     * Limits the memory used by the RAR5 decoder window, in bytes. An entry
+     * that would need a larger window is refused with an IOException before
+     * any allocation. 0 (the default) means no limit other than the Java heap.
+     *
+     * <p>The window of a non-solid entry is at most twice its unpacked size,
+     * whatever its dictionary; a solid entry needs its whole dictionary (see
+     * {@link Rar5Unpacker#requiredWindowSize(long, long, boolean)}). Version
+     * 2.1.0 refused every RAR5 dictionary above 128 MB; to keep a similar
+     * limit, call {@code setMaxDictionarySize(128L * 1024 * 1024)}.</p>
+     *
+     * @param bytes maximum window size in bytes, or 0 for no limit
+     */
+    public void setMaxDictionarySize(long bytes) {
+        if (bytes < 0) throw new IllegalArgumentException("Negative dictionary size limit: " + bytes);
+        maxWindowSize = bytes;
+    }
+
+    /** @return the limit set with {@link #setMaxDictionarySize(long)}, 0 if none */
+    public long getMaxDictionarySize() {
+        return maxWindowSize;
+    }
+
     public boolean areHeadersLocked() {
         return headersLocked;
     }
@@ -171,7 +195,7 @@ public final class RarArchive {
                     if (registry == null) registry = new Rar4DecompressorRegistry();
                     decodeRar4(current.rar4, registry, sink);
                 } else {
-                    if (decoder == null) decoder = new Rar5LZDecoder();
+                    if (decoder == null) decoder = new Rar5Unpacker();
                     decodeRar5(current.rar5, decoder, sink);
                 }
             }
@@ -220,7 +244,7 @@ public final class RarArchive {
         if (crc.getValue() != file.getCrc32()) throw new IOException("RAR4 entry checksum mismatch");
     }
 
-    private void decodeRar5(Rar5FileBlock file, Rar5LZDecoder decoder,
+    private void decodeRar5(Rar5FileBlock file, Rar5Unpacker decoder,
                             OutputStream output) throws Exception {
         long packedSize = file.getDataEnd() - file.getDataStart();
         boolean empty = packedSize == 0 && file.getUnpackedSize() == 0;
@@ -263,9 +287,11 @@ public final class RarArchive {
                 if (method < 1 || method > 5 || dictionary < 1 || dictionary > MAX_DICTIONARY) {
                     throw new IOException("Unsupported RAR5 compression settings");
                 }
-                if (!file.isSolid()) decoder.reset();
-                decoder.setDecoderProperties(file.getDecoderProperties());
-                decoder.decode(input, checked, packedSize, file.getUnpackedSize());
+                if (maxWindowSize > 0) {
+                    long needed = Rar5Unpacker.requiredWindowSize(dictionary, file.getUnpackedSize(), file.isSolid());
+                    if (needed > maxWindowSize) throw new IOException("RAR5 entry needs a " + (needed >> 20) + " MB window, above the limit of " + (maxWindowSize >> 20) + " MB set with setMaxDictionarySize()");
+                }
+                decoder.unpack(input, checked, file.getUnpackedSize(), dictionary, file.isSolid(), file.isV7());
             }
         }
         checked.verifySize("RAR5");

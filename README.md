@@ -1,6 +1,6 @@
 # unrar5j
 
-A pure Java RAR extractor (RAR4 and RAR5) with no native dependencies.
+A pure Java RAR extractor (RAR 1.5 to RAR 7.x) with no native dependencies.
 
 ```
                         ___
@@ -16,12 +16,14 @@ A pure Java RAR extractor (RAR4 and RAR5) with no native dependencies.
 
 - **Pure Java** - No native libraries or JNI required
 - **Zero dependencies** - No external libraries required, native or otherwise
-- **Lightweight** - ~12,000 lines of code covering full RAR4 and RAR5 support
+- **Lightweight** - ~14,000 lines of code covering full RAR4 and RAR5 support
 - **RAR4 and RAR5** - Automatic format detection, no configuration needed
+- **All compression versions** - RAR 1.5, RAR 2.x (including multimedia/audio mode), RAR 2.9-4.x and RAR 5.0-7.x
 - **Encryption** - AES-128 (RAR4) and AES-256 (RAR5) decryption
 - **Header Encryption** - Support for encrypted file names and headers
-- **Compression** - LZ77-based decompression with Huffman coding
-- **Filters** - DELTA, E8, E8E9 (x86), ARM (RAR5) filter support
+- **Compression** - LZ77-based decompression with Huffman coding, and the PPMd method of RAR 2.9-4.x
+- **Filters** - DELTA, E8, E8E9 (x86), ITANIUM, RGB, AUDIO (RAR4) and ARM (RAR5) filter support
+- **Large dictionaries** - RAR5 dictionaries above 1 GB and the RAR 7.0 algorithm (dictionaries above 4 GB)
 - **Solid Archives** - Proper handling of solid compression
 - **Multi-volume archives** - Extraction across split .partNN.rar sets
 - **CRC32 Verification** - Integrity check on extracted files
@@ -40,14 +42,14 @@ A pure Java RAR extractor (RAR4 and RAR5) with no native dependencies.
 <dependency>
   <groupId>io.github.realburst</groupId>
   <artifactId>unrar5j</artifactId>
-  <version>2.1.0</version>
+  <version>3.0.0</version>
 </dependency>
 ```
 
 ### Gradle
 
 ```groovy
-implementation 'io.github.realburst:unrar5j:2.1.0'
+implementation 'io.github.realburst:unrar5j:3.0.0'
 ```
 
 ## Command Line Usage
@@ -171,7 +173,21 @@ try (SeekableByteChannel channel = Files.newByteChannel(Paths.get("archive.rar")
 }
 ```
 
-This API supports single-volume archives and RAR5 dictionaries up to 128 MiB.
+This API supports single-volume archives. By default the RAR5 decoder window is
+limited only by the Java heap. To cap the memory it may use (for example on
+Android), call `setMaxDictionarySize` after `open`; an entry that would need a
+larger window is refused with an `IOException` before any allocation:
+
+```java
+RarArchive archive = RarArchive.open(channel, password);
+archive.setMaxDictionarySize(128L * 1024 * 1024); // bytes, 0 = no limit (default)
+```
+
+The limit applies to the memory really needed: the window of a non-solid entry
+is at most twice its unpacked size, whatever its dictionary, while a solid
+entry needs its whole dictionary. `Rar5Unpacker.requiredWindowSize(...)` returns
+the value that is checked.
+
 For encrypted headers, `areHeadersLocked()` reports when the archive needs to be
 reopened with a password. Encrypted entries in a clear index can be listed
 without a password. Extraction verifies the result as it streams, so discard
@@ -194,7 +210,7 @@ extraction.
 
 ## Supported Features
 
-| Feature | RAR4 | RAR5 |
+| Feature | RAR4 (1.5 - 4.x) | RAR5 (5.0 - 7.x) |
 | --- | --- | --- |
 | Store (no compression) | Yes | Yes |
 | Compressed extraction | Yes | Yes |
@@ -205,35 +221,57 @@ extraction.
 | Encrypted multi-volume | Yes | Yes |
 | CRC32 verification | Yes | Yes |
 | DELTA / E8 / E8E9 filters | Yes | Yes |
-| ARM filter | No | Yes |
-| BLAKE2sp verification | No | Yes |
-| PPMd method | No | n/a |
+| RGB / AUDIO / ITANIUM filters | Yes | n/a |
+| ARM filter | n/a | Yes |
+| BLAKE2sp verification | n/a | Yes |
+| PPMd method | Yes | n/a |
+| RAR 1.5 / 2.x compression (incl. audio mode) | Yes | n/a |
+| Dictionaries above 1 GB | n/a | Yes |
+| RAR 7.0 algorithm (dictionaries above 4 GB) | n/a | Yes |
 | Recovery records | No | No |
 
 ## What is not supported
 
 - Creating or modifying archives. This is a reader only.
-- The RAR4 PPMd method (0x35).
-- The rarer RAR4 VM filters (ITANIUM, RGB, AUDIO).
+- RAR 1.3 / 1.4 archives (`RE~^` signature).
+- The old RAR 1.5 / 2.x encryption (archives encrypted with RAR 2.x or earlier).
+- RAR5 file references (archives created with `rar -oi`).
+- Custom RAR 2.9-4.x VM programs other than the standard filters.
 - Archive comments and recovery records are skipped rather than exposed.
+
+## Memory
+
+RAR 1.5 / 2.x / 2.9-4.x windows are fixed (64 KB, 1 MB and 4 MB). A RAR5 window
+is at most twice the unpacked size of a non-solid file, and the full dictionary
+for a solid archive. Dictionaries above 1 GB (RAR 5.0 `-md2g` / `-md4g`, RAR 7.0)
+need a Java heap at least as large as the dictionary, for example `-Xmx6g` for
+a 5 GB dictionary.
 
 ## Building
 
 ```
-# Windows — list all sources then compile
-dir /s /b src\*.java > sources.txt
-javac -d bin @sources.txt
+# Windows - builds dist\unrar5j-<version>.jar and the sources jar
+build.bat 3.0.0
 
 # Linux / macOS
 find src -name "*.java" | xargs javac -d bin
-
-# Create JAR
+mkdir -p bin/META-INF && cp LICENSE NOTICE bin/META-INF/
 jar cfe unrar5j.jar be.stef.rar.Unrar5j -C bin .
 ```
+
+The LICENSE and NOTICE files must be included in the jar (META-INF), as
+required by the licenses of the third-party code listed in NOTICE.
 
 ## License
 
 Apache License 2.0 - See [LICENSE](https://github.com/RealBurst/unrar5j/blob/main/LICENSE)
+
+Some decompression code is ported from projects under compatible licenses
+(BSD 2-clause, MIT, public domain). Their copyright notices are kept in the
+source files and in [NOTICE](https://github.com/RealBurst/unrar5j/blob/main/NOTICE).
+
+Versions up to 2.1.0 contained decompression code partially derived or inspired by 7-Zip and
+junrar. Since 3.0.0 this code has been replaced by the ports listed below.
 
 ## Author
 
@@ -241,4 +279,9 @@ Apache License 2.0 - See [LICENSE](https://github.com/RealBurst/unrar5j/blob/mai
 
 ## Acknowledgments
 
-7-Zip by Igor Pavlov was a valuable reference for troubleshooting some decompression challenges.
+- RAR5 decompression is a Java port of the RAR5 reader of [libarchive](https://github.com/libarchive/libarchive) by Grzegorz Antoniak (BSD 2-clause license).
+- RAR 2.9-4.x decompression is a Java port of the RAR reader of libarchive by Tim Kientzle and Andres Mejia (BSD 2-clause license), extended with solid archive support.
+- The PPMd var.H model is a Java port of Ppmd7 by Igor Pavlov, based on PPMd by Dmitry Shkarin (public domain).
+- RAR 1.5 and 2.x decompression is a Java port of [KaitoKit](https://github.com/shunnag/kaitokit) by shunnag (MIT license).
+- The ITANIUM filter and the RAR 7.0 algorithm follow the format descriptions published by [bitplane/rar-research](https://github.com/bitplane/rar-research) and KaitoKit.
+- Thanks to [dev2ex](https://github.com/dev2ex) for the seekable `RarArchive` API and some fixes.

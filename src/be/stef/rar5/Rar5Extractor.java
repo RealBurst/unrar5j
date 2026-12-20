@@ -50,8 +50,7 @@ import be.stef.rar.util.VIntReader;
 import be.stef.rar5.blocks.Rar5FileBlock;
 import be.stef.rar5.blocks.Rar5MainArchiveBlock;
 import be.stef.rar5.crypto.Rar5Crypto;
-import be.stef.rar5.decompress.Rar5LZDecoder;
-import be.stef.rar5.decompress.Rar5PropertyEncoder;
+import be.stef.rar5.decompress.Rar5Unpacker;
 import be.stef.rar5.extra.Rar5ExtraCrypto;
 
 
@@ -600,18 +599,8 @@ public class Rar5Extractor {
 
            // All other compression methods 1 => 5
            if (ctx.decoder == null) {
-               ctx.decoder = new Rar5LZDecoder();
-           } else if (!file.isSolid()) {
-               ctx.decoder.reset();
+               ctx.decoder = new Rar5Unpacker();
            }
-
-           byte[] properties = Rar5PropertyEncoder.encodeWindowSize(
-               file.getWindowSize(),
-               file.isSolid(),
-               file.isV7()
-           );
-
-           ctx.decoder.setDecoderProperties(properties);
 
            try (FileOutputStream fos = new FileOutputStream(outputFile);
                 BufferedOutputStream bos = new BufferedOutputStream(fos, 1 << 18)) {
@@ -624,7 +613,7 @@ public class Rar5Extractor {
                    progressOut = (ProgressOutputStream) targetOut;
                }
 
-               ctx.decoder.decode(input, targetOut, null, unpackedSize);
+               ctx.decoder.unpack(input, targetOut, unpackedSize, file.getWindowSize(), file.isSolid(), file.isV7());
 
                if (progressOut != null) {
                    progressOut.finish();
@@ -680,23 +669,13 @@ public class Rar5Extractor {
             }
             
             if (ctx.decoder == null) {
-                ctx.decoder = new Rar5LZDecoder();
-            } else if (!file.isSolid()) {
-                ctx.decoder.reset();
+                ctx.decoder = new Rar5Unpacker();
             }
-            
-            byte[] properties = Rar5PropertyEncoder.encodeWindowSize(
-                  file.getWindowSize(),
-                  file.isSolid(),
-                  file.isV7()
-            );
-            
-            ctx.decoder.setDecoderProperties(properties);
             
             // Decode into an OutputStream that discards everything
             OutputStream nullOut = new NullOutputStream();
             
-            ctx.decoder.decode(input, nullOut, null, unpackedSize);
+            ctx.decoder.unpack(input, nullOut, unpackedSize, file.getWindowSize(), file.isSolid(), file.isV7());
         } catch (Exception e) {
             System.err.println("Warning: failed to decode skipped solid file: " + file.getFileName());
         }

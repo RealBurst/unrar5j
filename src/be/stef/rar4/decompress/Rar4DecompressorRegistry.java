@@ -34,8 +34,9 @@ public class Rar4DecompressorRegistry {
 
     public Rar4DecompressorRegistry() {
         register(new StoreDecompressor());
-        register(new Lz77Decompressor());
-        // register(new PpmDecompressor());   // phase 3
+        register(new Rar4Unpacker());
+        register(new Rar20Unpacker());
+        register(new Rar15Unpacker());
     }
 
     /**
