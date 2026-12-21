@@ -40,10 +40,9 @@ is a Java port of the RAR reader of libarchive
   Copyright (c) 2011 Andres Mejia
   All rights reserved.
 
-The PPMd variant H model (src/be/stef/rar4/decompress/Ppmd7.java) is a Java
-port of Ppmd7.c by Igor Pavlov (public domain), as distributed with
-libarchive (libarchive/archive_ppmd7.c), itself based on PPMd var.H by
-Dmitry Shkarin (public domain).
+The PPMd variant H model (src/be/stef/ppmd/Ppmd7.java) is a Java port of
+Ppmd7.c by Igor Pavlov (public domain), itself based on PPMd var.H by
+Dmitry Shkarin (public domain); it is shared with Arcana.
 
 The RAR 1.5 and RAR 2.0 decompression code
 (src/be/stef/rar4/decompress/Rar15Unpacker.java and Rar20Unpacker.java)

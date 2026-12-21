@@ -138,7 +138,7 @@ public class Unrar5j {
         System.out.println("                         ___");
         System.out.println("  _  _ _ _  _ _ __ _ _ _| __| (_)");
         System.out.println(" | || | ' \\| '_/ _` | '_|__ \\ | |");
-        System.out.println(" \\__,_|_|_||_| \\__,_|_| |___//__|  v3.0.0 - 2026.12.26");
+        System.out.println(" \\__,_|_|_||_| \\__,_|_| |___//__|  v3.0.1 - 2026.12.22");
         System.out.println("    Stephane BURY - Apache 2.0  [RAR4 / RAR5]");
         System.out.println();
     }

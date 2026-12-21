@@ -202,9 +202,27 @@ public final class Rar5Unpacker {
         fileSize = unpackedSize < 0 ? Long.MAX_VALUE : unpackedSize;
         try {
             unpackLoop(unpackedSize < 0);
+        } catch (IOException | RuntimeException e) {
+            salvage();
+            throw e;
         } finally {
             in = null;
             out = null;
+        }
+    }
+
+    /**
+     * After a decoding error, writes what was decoded and not yet written (up
+     * to the declared size, pending filters not applied), so that a forced
+     * extraction keeps as much of the file as possible. The error is still
+     * thrown by the caller.
+     */
+    private void salvage() {
+        try {
+            long to = Math.min(writePtr, fileSize);
+            if (to > lastWritePtr) writeWindow(lastWritePtr, to);
+        } catch (IOException | RuntimeException ignored) {
+            // the original error is reported
         }
     }
 
@@ -888,7 +906,10 @@ public final class Rar5Unpacker {
             }
 
             if (num < 256) {
-                if (wp >= size) throw new IOException("RAR5 data exceeds the declared size");
+                if (wp >= size) {
+                    writePtr = wp;
+                    throw new IOException("RAR5 data exceeds the declared size");
+                }
                 w[wpos] = (byte) num;
                 wpos = (wpos + 1) & mask;
                 wp++;
@@ -1014,7 +1035,10 @@ public final class Rar5Unpacker {
                 }
 
                 /* Copy, refusing to go past the declared size. */
-                if (wp > size || len > size - wp) throw new IOException("RAR5 data exceeds the declared size");
+                if (wp > size || len > size - wp) {
+                    writePtr = wp;
+                    throw new IOException("RAR5 data exceeds the declared size");
+                }
                 int src = (wpos - dist) & mask;
                 if (wpos + len <= w.length && src + len <= w.length) {
                     if (dist >= len && len >= 64) {

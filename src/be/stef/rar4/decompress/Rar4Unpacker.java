@@ -26,6 +26,8 @@
  */
 package be.stef.rar4.decompress;
 
+import be.stef.ppmd.Ppmd7;
+import be.stef.ppmd.RarRangeDecoder;
 import java.io.EOFException;
 import java.io.IOException;
 import java.io.InputStream;
@@ -211,7 +213,7 @@ public final class Rar4Unpacker implements Rar4Decompressor {
     private int ppmdEscape;
     private int dictionarySize;
     private Ppmd7 ppmd;
-    private Ppmd7.RangeDecoder rangeDecoder;
+    private RarRangeDecoder rangeDecoder;
 
     private boolean nextIsSolid;
 
@@ -268,9 +270,27 @@ public final class Rar4Unpacker implements Rar4Decompressor {
             }
             if (isPpmdBlock) readPpmdEndOfFileMarker();
             else readEndOfFileMarker();
+        } catch (IOException | RuntimeException e) {
+            salvage();
+            throw e;
         } finally {
             in = null;
             out = null;
+        }
+    }
+
+    /**
+     * After a decoding error, writes what was decoded and not yet written (up
+     * to the declared size, pending filters not applied), so that a forced
+     * extraction keeps as much of the file as possible. The error is still
+     * thrown by the caller.
+     */
+    private void salvage() {
+        try {
+            long to = Math.min(Math.min(position, fileEnd), written + WINDOW_SIZE);
+            if (to > written) writeWindow(written, to);
+        } catch (IOException | RuntimeException ignored) {
+            // the original error is reported
         }
     }
 
@@ -316,7 +336,10 @@ public final class Rar4Unpacker implements Rar4Decompressor {
             long beforeWritten = written;
 
             if (isPpmdBlock) {
-                decodePpmd();
+                long end = written + WINDOW_SIZE - MAX_MATCH;
+                if (filterStart < end) end = filterStart;
+                if (fileEnd < end) end = fileEnd;
+                decodePpmd(end);
             } else if (!endOfStream) {
                 long end = written + WINDOW_SIZE - MAX_MATCH;
                 if (filterStart < end) end = filterStart;
@@ -475,9 +498,10 @@ public final class Rar4Unpacker implements Rar4Decompressor {
                 if (maxOrder == 1) throw new IOException("Invalid RAR4 PPMd order");
                 if (dictionarySize == 0) throw new IOException("Invalid zero RAR4 PPMd memory size");
 
-                if (ppmd == null || ppmd.size() != dictionarySize) ppmd = new Ppmd7(dictionarySize);
-                if ((ppmdFlags & 0x40) != 0) ppmd.initEsc = ppmdEscape;
-                if (rangeDecoder == null) rangeDecoder = new Ppmd7.RangeDecoder(this::readPpmdByte);
+                if (dictionarySize < Ppmd7.MIN_MEM_SIZE || dictionarySize > Ppmd7.MAX_MEM_SIZE) throw new IOException("Invalid RAR4 PPMd memory size: " + dictionarySize);
+                if (ppmd == null || ppmd.getSize() != dictionarySize) ppmd = new Ppmd7(dictionarySize);
+                if ((ppmdFlags & 0x40) != 0) ppmd.setInitEsc(ppmdEscape);
+                if (rangeDecoder == null) rangeDecoder = new RarRangeDecoder(this::readPpmdByte);
                 if (!rangeDecoder.init()) throw new IOException("Unable to initialize the RAR4 PPMd range decoder");
                 ppmd.init(maxOrder);
                 ppmdValid = true;
@@ -777,12 +801,11 @@ public final class Rar4Unpacker implements Rar4Decompressor {
         return sym;
     }
 
-    /** Decodes PPMd symbols until a stop point (filter start, window limit, file end). */
-    private void decodePpmd() throws IOException {
-        long end = written + WINDOW_SIZE - MAX_MATCH;
-        if (filterStart < end) end = filterStart;
-        if (fileEnd < end) end = fileEnd;
-
+    /**
+     * Decodes PPMd symbols until {@code end} (filter start, window limit, file
+     * end), or until a filter defined in the PPMd data starts before it.
+     */
+    private void decodePpmd(long end) throws IOException {
         while (position < end) {
             if (ppmdEod) {
                 endOfStream = true;
@@ -805,7 +828,9 @@ public final class Rar4Unpacker implements Rar4Decompressor {
                     ppmdEod = true;
                     break;
                 case 3:
-                    throw new IOException("RAR4 filters inside PPMd data are not supported");
+                    readPpmdFilter();
+                    if (filterStart < end) end = filterStart;
+                    break;
                 case 4: {
                     int lzssOffset = 0;
                     for (int i = 2; i >= 0; i--) lzssOffset |= decodePpmdSymbol() << (i * 8);
@@ -828,6 +853,21 @@ public final class Rar4Unpacker implements Rar4Decompressor {
     /* ---------------------------------------------------------------- */
     /* Filters                                                           */
     /* ---------------------------------------------------------------- */
+
+    /** A filter defined in PPMd data (unrar ReadVMCodePPM): same layout as readFilter, bytes from the PPMd model. */
+    private void readPpmdFilter() throws IOException {
+        int flags = decodePpmdSymbol();
+        int length = (flags & 0x07) + 1;
+        if (length == 7) {
+            length = decodePpmdSymbol() + 7;
+        } else if (length == 8) {
+            length = decodePpmdSymbol() << 8;
+            length |= decodePpmdSymbol();
+        }
+        byte[] code = new byte[length];
+        for (int i = 0; i < length; i++) code[i] = (byte) decodePpmdSymbol();
+        parseFilter(code, length, flags);
+    }
 
     private void readFilter() throws IOException {
         int flags = readByte();
@@ -969,18 +1009,23 @@ public final class Rar4Unpacker implements Rar4Decompressor {
         long start = filterStart;
         long end = start + filter.blockLength;
 
-        /* Decode the whole filtered block. */
+        /*
+         * Decode the whole filtered block. A block may go past the end of the
+         * file (the encoder does not shorten the last filter): only the bytes of
+         * the file are decoded, the filter runs on the whole block as unrar and
+         * 7-Zip do, and only the bytes of the file are written.
+         */
+        long limit = Math.min(end, fileEnd);
         filterStart = Long.MAX_VALUE;
-        while (position < end) {
+        while (position < limit) {
             long before = position;
-            if (isPpmdBlock) {
-                throw new IOException("RAR4 filters inside PPMd data are not supported");
-            }
+            boolean wasPpmd = isPpmdBlock;
             if (endOfStream) break;
-            expand(end);
-            if (position == before) break;
+            if (isPpmdBlock) decodePpmd(limit);
+            else expand(limit);
+            if (position == before && isPpmdBlock == wasPpmd) break; // no progress (a switch between LZ and PPMd is progress)
         }
-        if (position < end) throw new EOFException("Truncated RAR4 data in a filtered block");
+        if (position < limit) throw new EOFException("Truncated RAR4 data in a filtered block");
         if (position > end + MAX_MATCH) throw new IOException("Bad RAR4 data: filter block was not decoded exactly");
         if (stack != filter) throw new IOException("Bad RAR4 data: filter stack changed");
 
@@ -1009,9 +1054,9 @@ public final class Rar4Unpacker implements Rar4Decompressor {
             filterStart = stack.blockStartPos;
         }
 
-        if (end > fileEnd) throw new IOException("RAR4 filtered block exceeds the declared size");
-        out.write(vmMemory, lastFilterAddress, lastFilterLength);
-        written = end;
+        int length = (int) Math.min(lastFilterLength, fileEnd - start);
+        out.write(vmMemory, lastFilterAddress, length);
+        written = Math.min(end, fileEnd);
     }
 
     private void copyFromWindow(byte[] dst, long startPos, int length) {
