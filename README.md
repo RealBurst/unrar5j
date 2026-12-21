@@ -42,14 +42,14 @@ A pure Java RAR extractor (RAR 1.5 to RAR 7.x) with no native dependencies.
 <dependency>
   <groupId>io.github.realburst</groupId>
   <artifactId>unrar5j</artifactId>
-  <version>3.0.1</version>
+  <version>x.x.x</version>
 </dependency>
 ```
 
 ### Gradle
 
 ```groovy
-implementation 'io.github.realburst:unrar5j:3.0.1'
+implementation 'io.github.realburst:unrar5j:x.x.x'
 ```
 
 ## Command Line Usage
@@ -251,7 +251,7 @@ a 5 GB dictionary.
 
 ```
 # Windows - builds dist\unrar5j-<version>.jar and the sources jar
-build.bat 3.0.1
+build.bat x.x.x
 
 # Linux / macOS
 find src -name "*.java" | xargs javac -d bin
